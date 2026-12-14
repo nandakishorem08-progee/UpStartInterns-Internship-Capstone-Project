@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ESP32 Temperature Dashboard</title>
+<style>
+  :root {
+    --bg: #eef3f4; --panel: #ffffff; --ink: #12333a; --muted: #5b7378;
+    --line: #cfdcde; --accent: #0b7a75; --warn: #c2410c; --ok: #15803d;
+    color-scheme: light;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0e1c1f; --panel: #14272b; --ink: #e3f0f1; --muted: #8fa8ac;
+      --line: #264047; --accent: #4fd1c5; --warn: #fb923c; --ok: #4ade80;
+      color-scheme: dark;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 24px 16px; background: var(--bg); color: var(--ink);
+    font-family: "Segoe UI", system-ui, -apple-system, Arial, sans-serif;
+  }
+  main { max-width: 720px; margin: 0 auto; }
+  h1 { font-size: 1.25rem; margin: 0 0 4px; font-weight: 600; }
+  .sub { color: var(--muted); margin: 0 0 20px; font-size: .9rem; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 20px; margin-bottom: 16px; }
+  .reading { display: flex; align-items: baseline; gap: 8px; }
+  .reading .value { font-size: clamp(3.5rem, 16vw, 6rem); font-weight: 300; line-height: 1; font-variant-numeric: tabular-nums; }
+  .reading .unit { font-size: 1.5rem; color: var(--muted); }
+  .status { display: flex; align-items: center; gap: 8px; margin-top: 12px; font-size: .95rem; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); flex: none; }
+  .dot.ok { background: var(--ok); } .dot.warn { background: var(--warn); }
+  .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-top: 16px; }
+  .stats div { border-top: 1px solid var(--line); padding-top: 8px; }
+  .stats span { display: block; color: var(--muted); font-size: .8rem; }
+  .stats strong { font-size: 1.15rem; font-weight: 600; font-variant-numeric: tabular-nums; }
+  svg { width: 100%; height: auto; display: block; }
+  .axis { stroke: var(--line); stroke-width: 1; }
+  .lbl { fill: var(--muted); font-size: 11px; }
+  .line { fill: none; stroke: var(--accent); stroke-width: 2.5; stroke-linejoin: round; stroke-linecap: round; }
+  .pt { fill: var(--accent); }
+  .empty { color: var(--muted); text-align: center; padding: 32px 0; }
+  footer { color: var(--muted); font-size: .8rem; }
+  code { font-family: Consolas, monospace; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Room temperature</h1>
+  <p class="sub">Live from an ESP32 + DHT22, delivered over MQTT.</p>
+
+  <section class="panel" aria-live="polite">
+    <div class="reading"><span class="value" id="temp">--</span><span class="unit">&deg;C</span></div>
+    <div class="status"><span class="dot" id="dot"></span><span id="status">Connecting to broker&hellip;</span></div>
+    <div class="stats">
+      <div><span>Lowest</span><strong id="min">--</strong></div>
+      <div><span>Highest</span><strong id="max">--</strong></div>
+      <div><span>Readings received</span><strong id="count">0</strong></div>
+    </div>
+  </section>
+
+  <section class="panel">
+    <svg id="chart" viewBox="0 0 640 240" role="img" aria-label="Chart of recent temperature readings"></svg>
+  </section>
+
+  <footer>Broker <code id="b"></code> &middot; topic <code id="t"></code></footer>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.3.4/dist/mqtt.min.js"></script>
+<script>
+  // ---- Settings: change these to match your firmware's secrets.h ----
+  const BROKER_URL = "wss://broker.hivemq.com:8884/mqtt"; // WebSocket port (the ESP32 uses 1883)
+  const TOPIC = "ttopic/nanda";
+  const STALE_AFTER_MS = 30000;   // no data for this long = device probably offline
+  const MAX_POINTS = 40;          // readings kept on the chart
+
+  const readings = [];            // {t: arrival time (ms), v: temperature}
+  let total = 0, lastArrival = 0, connected = false;
+
+  const $ = id => document.getElementById(id);
+  $("b").textContent = BROKER_URL; $("t").textContent = TOPIC;
+
+  function setStatus(cls, text) { $("dot").className = "dot " + cls; $("status").textContent = text; }
+
+  function refreshStatus() {
+    if (!connected) return setStatus("warn", "Not connected to the broker");
+    if (!lastArrival) return setStatus("", "Connected. Waiting for the first reading\u2026");
+    const age = Date.now() - lastArrival;
+    if (age > STALE_AFTER_MS) setStatus("warn", "No data for " + Math.round(age / 1000) + " s. The device may be offline.");
+    else setStatus("ok", "Live. Last reading " + Math.round(age / 1000) + " s ago");
+  }
+
+  function draw() {
+    const svg = $("chart");
+    if (!readings.length) { svg.innerHTML = '<text class="lbl" x="320" y="120" text-anchor="middle">Chart appears when readings arrive</text>'; return; }
+    const W = 640, H = 240, L = 44, R = 12, T = 12, B = 24;
+    let lo = Math.min(...readings.map(r => r.v)), hi = Math.max(...readings.map(r => r.v));
+    if (hi - lo < 2) { const mid = (hi + lo) / 2; lo = mid - 1; hi = mid + 1; }
+    const x = i => readings.length === 1 ? (L + W - R) / 2 : L + i * (W - L - R) / (readings.length - 1);
+    const y = v => T + (hi - v) * (H - T - B) / (hi - lo);
+    const pts = readings.map((r, i) => x(i).toFixed(1) + "," + y(r.v).toFixed(1)).join(" ");
+    let out = "";
+    [hi, (hi + lo) / 2, lo].forEach(v => {
+      out += '<line class="axis" x1="' + L + '" x2="' + (W - R) + '" y1="' + y(v) + '" y2="' + y(v) + '"/>' +
+             '<text class="lbl" x="' + (L - 6) + '" y="' + (y(v) + 4) + '" text-anchor="end">' + v.toFixed(1) + '</text>';
+    });
+    out += '<polyline class="line" points="' + pts + '"/>';
+    readings.forEach((r, i) => { out += '<circle class="pt" r="3" cx="' + x(i) + '" cy="' + y(r.v) + '"/>'; });
+    out += '<text class="lbl" x="' + L + '" y="' + (H - 6) + '">older</text>' +
+           '<text class="lbl" x="' + (W - R) + '" y="' + (H - 6) + '" text-anchor="end">newest</text>';
+    svg.innerHTML = out;
+  }
+
+  function onReading(v) {
+    total++; lastArrival = Date.now();
+    readings.push({ t: lastArrival, v });
+    if (readings.length > MAX_POINTS) readings.shift();
+    const vals = readings.map(r => r.v);
+    $("temp").textContent = v.toFixed(1);
+    $("min").textContent = Math.min(...vals).toFixed(1);
+    $("max").textContent = Math.max(...vals).toFixed(1);
+    $("count").textContent = total;
+    draw(); refreshStatus();
+  }
+
+  const client = mqtt.connect(BROKER_URL, { reconnectPeriod: 3000 }); // auto-reconnect every 3 s
+  client.on("connect", () => { connected = true; client.subscribe(TOPIC); refreshStatus(); });
+  client.on("close", () => { connected = false; refreshStatus(); });
+  client.on("message", (topic, payload) => {
+    const v = parseFloat(payload.toString());
+    if (!isNaN(v)) onReading(v);
+  });
+
+  draw();
+  setInterval(refreshStatus, 1000);
+</script>
+</body>
+</html>
